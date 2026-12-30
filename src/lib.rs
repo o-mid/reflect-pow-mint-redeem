@@ -189,11 +189,92 @@ fn load(program_id: &Pubkey, account: &AccountInfo) -> Result<Vault, ProgramErro
     if vault.is_initialized != 1 {
         return Err(VaultError::NotInitialized.into());
     }
-    let (pda, _) = derive_vault(program_id, &vault.authority, &vault.usdc_mint);
-    if account.key != &pda {
+    let (pda, bump) = derive_vault(program_id, &vault.authority, &vault.usdc_mint);
+    if account.key != &pda || vault.bump != bump {
         return Err(VaultError::BadAccount.into());
     }
     Ok(vault)
+}
+
+fn read_vault_usdc(
+    vault: &Vault,
+    vault_ai: &AccountInfo,
+    vault_usdc: &AccountInfo,
+) -> Result<TokenAccount, ProgramError> {
+    if vault_usdc.owner != &spl_token::id() || vault_usdc.key != &vault.vault_usdc {
+        return Err(VaultError::BadAccount.into());
+    }
+    let account = TokenAccount::unpack(&vault_usdc.data.borrow())?;
+    if account.mint != vault.usdc_mint || account.owner != *vault_ai.key {
+        return Err(VaultError::BadAccount.into());
+    }
+    Ok(account)
+}
+
+fn sync_assets(
+    vault: &mut Vault,
+    vault_ai: &AccountInfo,
+    vault_usdc: &AccountInfo,
+) -> ProgramResult {
+    let balance = read_vault_usdc(vault, vault_ai, vault_usdc)?.amount;
+    if balance < vault.total_assets {
+        return Err(VaultError::Insolvent.into());
+    }
+    vault.total_assets = balance;
+    Ok(())
+}
+
+fn create_vault_account<'a>(
+    program_id: &Pubkey,
+    authority: &AccountInfo<'a>,
+    vault_ai: &AccountInfo<'a>,
+    system_program: &AccountInfo<'a>,
+    usdc_mint: &Pubkey,
+    bump: u8,
+) -> ProgramResult {
+    if vault_ai.owner == program_id || !vault_ai.data_is_empty() {
+        return Err(VaultError::BadAccount.into());
+    }
+    if vault_ai.owner != &solana_program::system_program::id() {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let rent = Rent::get()?.minimum_balance(Vault::LEN);
+    let seeds = signer_seeds(authority.key, usdc_mint, &bump);
+    if vault_ai.lamports() == 0 {
+        invoke_signed(
+            &system_instruction::create_account(
+                authority.key,
+                vault_ai.key,
+                rent,
+                Vault::LEN as u64,
+                program_id,
+            ),
+            &[authority.clone(), vault_ai.clone(), system_program.clone()],
+            &[&seeds],
+        )?;
+    } else {
+        if vault_ai.lamports() < rent {
+            invoke(
+                &system_instruction::transfer(
+                    authority.key,
+                    vault_ai.key,
+                    rent - vault_ai.lamports(),
+                ),
+                &[authority.clone(), vault_ai.clone(), system_program.clone()],
+            )?;
+        }
+        invoke_signed(
+            &system_instruction::allocate(vault_ai.key, Vault::LEN as u64),
+            &[vault_ai.clone(), system_program.clone()],
+            &[&seeds],
+        )?;
+        invoke_signed(
+            &system_instruction::assign(vault_ai.key, program_id),
+            &[vault_ai.clone(), system_program.clone()],
+            &[&seeds],
+        )?;
+    }
+    Ok(())
 }
 
 fn save(account: &AccountInfo, vault: &Vault) -> ProgramResult {
@@ -234,19 +315,21 @@ fn initialize(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(VaultError::BadAccount.into());
     }
     let usdc_acc = TokenAccount::unpack(&vault_usdc.data.borrow())?;
-    if usdc_acc.owner != pda || usdc_acc.mint != *usdc_mint.key {
+    if usdc_acc.owner != pda
+        || usdc_acc.mint != *usdc_mint.key
+        || usdc_acc.close_authority.is_some()
+        || usdc_acc.delegate.is_some()
+        || usdc_acc.is_frozen()
+    {
         return Err(VaultError::BadAccount.into());
     }
-    invoke_signed(
-        &system_instruction::create_account(
-            authority.key,
-            vault_ai.key,
-            Rent::get()?.minimum_balance(Vault::LEN),
-            Vault::LEN as u64,
-            program_id,
-        ),
-        &[authority.clone(), vault_ai.clone(), system_program.clone()],
-        &[&signer_seeds(authority.key, usdc_mint.key, &bump)],
+    create_vault_account(
+        program_id,
+        authority,
+        vault_ai,
+        system_program,
+        usdc_mint.key,
+        bump,
     )?;
     save(
         vault_ai,
@@ -288,10 +371,17 @@ fn exchange(
     if vault_usdc.key != &vault.vault_usdc || receipt_mint.key != &vault.receipt_mint {
         return Err(VaultError::BadAccount.into());
     }
+    if receipt_mint.owner != token_program.key {
+        return Err(VaultError::BadAccount.into());
+    }
+    sync_assets(&mut vault, vault_ai, vault_usdc)?;
     for (account, mint, owner) in [
         (user_usdc, &vault.usdc_mint, user.key),
         (user_receipt, &vault.receipt_mint, user.key),
     ] {
+        if account.owner != token_program.key {
+            return Err(VaultError::BadAccount.into());
+        }
         let token = TokenAccount::unpack(&account.data.borrow())?;
         if token.mint != *mint || token.owner != *owner {
             return Err(VaultError::BadAccount.into());
@@ -395,14 +485,7 @@ fn sync_nav(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let vault_ai = next_account_info(accounts)?;
     let vault_usdc = next_account_info(accounts)?;
     let mut vault = load(program_id, vault_ai)?;
-    if vault_usdc.key != &vault.vault_usdc {
-        return Err(VaultError::BadAccount.into());
-    }
-    let balance = TokenAccount::unpack(&vault_usdc.data.borrow())?.amount;
-    if balance < vault.total_assets {
-        return Err(VaultError::Insolvent.into());
-    }
-    vault.total_assets = balance;
+    sync_assets(&mut vault, vault_ai, vault_usdc)?;
     vault.refresh_nav()?;
     save(vault_ai, &vault)
 }

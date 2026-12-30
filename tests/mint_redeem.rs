@@ -10,9 +10,26 @@ use solana_sdk::{
 };
 use spl_token::state::{Account as TokenAccount, Mint};
 
+async fn unique_ixs(
+    banks: &mut BanksClient,
+    payer: &Keypair,
+    ixs: &[Instruction],
+) -> Vec<Instruction> {
+    let rent = banks.get_rent().await.unwrap().minimum_balance(0);
+    let nonce = Keypair::new();
+    let mut ixs = ixs.to_vec();
+    ixs.push(system_instruction::transfer(
+        &payer.pubkey(),
+        &nonce.pubkey(),
+        rent,
+    ));
+    ixs
+}
+
 async fn send(banks: &mut BanksClient, payer: &Keypair, ixs: &[Instruction], extra: &[&Keypair]) {
     let hash = banks.get_latest_blockhash().await.unwrap();
-    let mut tx = Transaction::new_with_payer(ixs, Some(&payer.pubkey()));
+    let ixs = unique_ixs(banks, payer, ixs).await;
+    let mut tx = Transaction::new_with_payer(&ixs, Some(&payer.pubkey()));
     let mut signers = vec![payer];
     signers.extend_from_slice(extra);
     tx.sign(&signers, hash);
@@ -25,7 +42,8 @@ async fn try_send(
     ixs: &[Instruction],
 ) -> Result<(), BanksClientError> {
     let hash = banks.get_latest_blockhash().await.unwrap();
-    let mut tx = Transaction::new_with_payer(ixs, Some(&payer.pubkey()));
+    let ixs = unique_ixs(banks, payer, ixs).await;
+    let mut tx = Transaction::new_with_payer(&ixs, Some(&payer.pubkey()));
     tx.sign(&[payer], hash);
     banks.process_transaction(tx).await
 }
@@ -317,10 +335,7 @@ async fn redeem_burns_receipts_and_pays_pro_rata() {
 
     let assets_before = vault.total_assets;
     let over = w.redeem(vault.total_shares + 1);
-    let hash = w.banks.get_latest_blockhash().await.unwrap();
-    let mut tx = Transaction::new_with_payer(&[over], Some(&w.payer.pubkey()));
-    tx.sign(&[&w.payer], hash);
-    assert!(w.banks.process_transaction(tx).await.is_err());
+    assert!(try_send(&mut w.banks, &w.payer, &[over]).await.is_err());
     let vault = w.vault().await;
     assert_eq!(vault.total_assets, assets_before);
     assert_eq!(w.supply().await, vault.total_shares);
@@ -649,4 +664,258 @@ fn sync_nav_ix(program_id: &Pubkey, vault: &Pubkey, vault_usdc: &Pubkey) -> Inst
         ],
         vec![3],
     )
+}
+
+#[tokio::test]
+async fn initialize_succeeds_if_vault_pda_was_prefunded() {
+    let program_id = Pubkey::new_unique();
+    let mut test = ProgramTest::new(
+        "reflect_pow_mint_redeem",
+        program_id,
+        processor!(reflect_pow_mint_redeem::process_instruction),
+    );
+    test.add_program(
+        "spl_token",
+        spl_token::id(),
+        processor!(spl_token::processor::Processor::process),
+    );
+    let (mut banks, payer, _) = test.start().await;
+    let usdc_mint = Keypair::new();
+    let receipt_mint = Keypair::new();
+    let vault_usdc = Keypair::new();
+    let (vault, _) = derive_vault(&program_id, &payer.pubkey(), &usdc_mint.pubkey());
+    create(
+        &mut banks,
+        &payer,
+        &usdc_mint,
+        Mint::LEN,
+        &spl_token::id(),
+        spl_token::instruction::initialize_mint(
+            &spl_token::id(),
+            &usdc_mint.pubkey(),
+            &payer.pubkey(),
+            None,
+            6,
+        )
+        .unwrap(),
+    )
+    .await;
+    create(
+        &mut banks,
+        &payer,
+        &receipt_mint,
+        Mint::LEN,
+        &spl_token::id(),
+        spl_token::instruction::initialize_mint(
+            &spl_token::id(),
+            &receipt_mint.pubkey(),
+            &vault,
+            None,
+            6,
+        )
+        .unwrap(),
+    )
+    .await;
+    create(
+        &mut banks,
+        &payer,
+        &vault_usdc,
+        TokenAccount::LEN,
+        &spl_token::id(),
+        spl_token::instruction::initialize_account3(
+            &spl_token::id(),
+            &vault_usdc.pubkey(),
+            &usdc_mint.pubkey(),
+            &vault,
+        )
+        .unwrap(),
+    )
+    .await;
+    let prefund = banks.get_rent().await.unwrap().minimum_balance(0);
+    send(
+        &mut banks,
+        &payer,
+        &[system_instruction::transfer(
+            &payer.pubkey(),
+            &vault,
+            prefund,
+        )],
+        &[],
+    )
+    .await;
+    send(
+        &mut banks,
+        &payer,
+        &[initialize_ix(
+            &program_id,
+            &payer.pubkey(),
+            &vault,
+            &usdc_mint.pubkey(),
+            &receipt_mint.pubkey(),
+            &vault_usdc.pubkey(),
+        )],
+        &[],
+    )
+    .await;
+    let vault_state = Vault::unpack(&raw(&mut banks, &vault).await).unwrap();
+    assert_eq!(vault_state.is_initialized, 1);
+    assert_eq!(vault_state.total_shares, 0);
+}
+
+#[tokio::test]
+async fn initialize_rejects_vault_token_account_with_close_authority() {
+    let program_id = Pubkey::new_unique();
+    let mut test = ProgramTest::new(
+        "reflect_pow_mint_redeem",
+        program_id,
+        processor!(reflect_pow_mint_redeem::process_instruction),
+    );
+    test.add_program(
+        "spl_token",
+        spl_token::id(),
+        processor!(spl_token::processor::Processor::process),
+    );
+    let (mut banks, payer, _) = test.start().await;
+    let usdc_mint = Keypair::new();
+    let receipt_mint = Keypair::new();
+    let vault_usdc = Keypair::new();
+    let attacker = Keypair::new();
+    let (vault, _) = derive_vault(&program_id, &payer.pubkey(), &usdc_mint.pubkey());
+    create(
+        &mut banks,
+        &payer,
+        &usdc_mint,
+        Mint::LEN,
+        &spl_token::id(),
+        spl_token::instruction::initialize_mint(
+            &spl_token::id(),
+            &usdc_mint.pubkey(),
+            &payer.pubkey(),
+            None,
+            6,
+        )
+        .unwrap(),
+    )
+    .await;
+    create(
+        &mut banks,
+        &payer,
+        &receipt_mint,
+        Mint::LEN,
+        &spl_token::id(),
+        spl_token::instruction::initialize_mint(
+            &spl_token::id(),
+            &receipt_mint.pubkey(),
+            &vault,
+            None,
+            6,
+        )
+        .unwrap(),
+    )
+    .await;
+    create(
+        &mut banks,
+        &payer,
+        &vault_usdc,
+        TokenAccount::LEN,
+        &spl_token::id(),
+        spl_token::instruction::initialize_account3(
+            &spl_token::id(),
+            &vault_usdc.pubkey(),
+            &usdc_mint.pubkey(),
+            &attacker.pubkey(),
+        )
+        .unwrap(),
+    )
+    .await;
+    send(
+        &mut banks,
+        &payer,
+        &[
+            system_instruction::transfer(&payer.pubkey(), &attacker.pubkey(), 1_000_000_000),
+            spl_token::instruction::set_authority(
+                &spl_token::id(),
+                &vault_usdc.pubkey(),
+                Some(&attacker.pubkey()),
+                spl_token::instruction::AuthorityType::CloseAccount,
+                &attacker.pubkey(),
+                &[],
+            )
+            .unwrap(),
+            spl_token::instruction::set_authority(
+                &spl_token::id(),
+                &vault_usdc.pubkey(),
+                Some(&vault),
+                spl_token::instruction::AuthorityType::AccountOwner,
+                &attacker.pubkey(),
+                &[],
+            )
+            .unwrap(),
+        ],
+        &[&attacker],
+    )
+    .await;
+    let token = TokenAccount::unpack(&raw(&mut banks, &vault_usdc.pubkey()).await).unwrap();
+    assert_eq!(token.owner, vault);
+    assert_eq!(
+        token.close_authority,
+        solana_sdk::program_option::COption::Some(attacker.pubkey())
+    );
+    assert!(try_send(
+        &mut banks,
+        &payer,
+        &[initialize_ix(
+            &program_id,
+            &payer.pubkey(),
+            &vault,
+            &usdc_mint.pubkey(),
+            &receipt_mint.pubkey(),
+            &vault_usdc.pubkey(),
+        )],
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn deposit_before_sync_does_not_mint_against_stale_assets() {
+    let mut w = world().await;
+    let first = 2_000_000u64;
+    let (fund, deposit) = (w.fund(first), w.deposit(first));
+    send(&mut w.banks, &w.payer, &[fund, deposit], &[]).await;
+    let donate = w.donate(first);
+    send(&mut w.banks, &w.payer, &[donate], &[]).await;
+    let booked = w.vault().await;
+    assert_eq!(booked.total_assets, first);
+    let vault_usdc = w.vault_usdc;
+    assert_eq!(w.amount(&vault_usdc).await, first * 2);
+
+    let second = 2_000_000u64;
+    let (fund_again, deposit_again) = (w.fund(second), w.deposit(second));
+    send(&mut w.banks, &w.payer, &[fund_again, deposit_again], &[]).await;
+    let vault = w.vault().await;
+    let live = w.amount(&vault_usdc).await;
+    assert_eq!(live, first * 3);
+    assert_eq!(vault.total_assets, live);
+
+    let second_shares = vault.total_shares - booked.total_shares;
+    let claim = quote_assets(second_shares, vault.total_assets, vault.total_shares).unwrap();
+    assert!(claim <= second);
+}
+
+#[tokio::test]
+async fn redeem_before_sync_pays_against_live_balance() {
+    let mut w = world().await;
+    let deposit = 2_000_000u64;
+    let (fund, mint) = (w.fund(deposit), w.deposit(deposit));
+    send(&mut w.banks, &w.payer, &[fund, mint], &[]).await;
+    let shares = w.vault().await.total_shares;
+    let donate = w.donate(500_000);
+    send(&mut w.banks, &w.payer, &[donate], &[]).await;
+    let user_usdc = w.user_usdc;
+    let before = w.amount(&user_usdc).await;
+    let redeem = w.redeem(shares);
+    send(&mut w.banks, &w.payer, &[redeem], &[]).await;
+    let paid = w.amount(&user_usdc).await - before;
+    assert_eq!(paid, 2_499_999);
 }
